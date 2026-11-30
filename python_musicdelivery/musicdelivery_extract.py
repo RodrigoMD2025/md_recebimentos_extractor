@@ -961,7 +961,7 @@ def compute_precheck(
     plan["playlists_pendentes"] = (
         []
         if getattr(args, "skip_playlist_details", False)
-        else pending_playlist_ids(conn, plan, getattr(args, "playlist_failure_ttl", 24.0))
+        else pending_playlist_ids(conn, plan, getattr(args, "playlist_failure_ttl", 168.0))
     )
     plan["nada_a_fazer"] = (
         not plan["clientes_alvo"]
@@ -1633,7 +1633,7 @@ def retry_missing_playlists(
     *,
     attempts: int = 2,
     delay: float = 0.8,
-    ttl_hours: float = 24.0,
+    ttl_hours: float = 168.0,
     current_failures: set[int] | None = None,
 ) -> tuple[int, int]:
     """Recupera playlists referenciadas que ficaram sem detalhe na coleta.
@@ -1987,8 +1987,8 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
                         help="Não abre o link de cada playlist (metadados/músicas/vínculos).")
     parser.add_argument("--retry-playlists", action="store_true",
                         help="Ao final, tenta novamente as playlists que ficaram sem detalhe.")
-    parser.add_argument("--playlist-failure-ttl", type=float, default=24.0,
-                        help="Ignora por N horas a playlist que já falhou (0 desliga o TTL).")
+    parser.add_argument("--playlist-failure-ttl", type=float, default=168.0,
+                        help="Ignora por N horas a playlist que já falhou (padrão 168h = 7 dias; 0 desliga).")
     parser.add_argument("--precheck", action="store_true",
                         help="Lê a listagem e registra o que mudou antes de extrair.")
     parser.add_argument("--precheck-only", action="store_true",

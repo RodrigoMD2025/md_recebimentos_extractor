@@ -611,7 +611,7 @@ alterados, só eles são recoletados e só as playlists sem detalhe são abertas
 O workflow exporta o estado atual do Neon para o SQLite antes da extração
 (`node scripts/export-musicdelivery.js`), porque o runner nasce vazio. O schema do SQLite é criado
 pelo próprio extrator (`--init-db`). Playlists que falharam ficam registradas em `meta.playlist_falhas`
-com timestamp e são puladas por 24 h (`--playlist-failure-ttl`), o que evita gastar ~1 min por
+com timestamp e são puladas por 7 dias (`--playlist-failure-ttl`), o que evita gastar ~1 min por
 playlist que a origem devolve 500 há dias.
 
 ### Progresso, ETA e cronômetro

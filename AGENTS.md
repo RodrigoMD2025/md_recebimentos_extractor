@@ -55,7 +55,7 @@ Fix production app (Recebimentos/Contratos sections), align local server with pr
 ## Next Steps
 - Validar o menu reescrito no navegador em producao.
 - Investigar a extracao: 214 Inativos com `data_termino = 'Não definido'`, 44 contratantes vazios, 2 registros orfaos de R$ 330k.
-- Rodar a primeira execucao incremental real no CI: ela ainda tenta as 10 playlists quebradas (nao ha TTL no Neon); a partir da segunda o TTL de 24h as pula.
+- A primeira execucao incremental real ja rodou (30/11, run 125733050509); o `playlist_falhas` esta no Neon. **Decisao de 30/11: a execucao incremental fica manual** (botoes do painel / Run workflow); nenhum workflow tem `schedule:` e o `vercel.json` nao tem cron.
 - (Opcional) Exibir `md_meta.precheck_ultimo` no monitor de Clientes MD para mostrar o que a ultima execucao complementou.
 
 ## Critical Context
@@ -155,9 +155,9 @@ order_by=codigo ASC: MD1, MD2, MD3...; invalid order_by cai no default data_term
 - **A celula de playlists da listagem repete linhas vazias** (ex.: id 8807 sem nome duas vezes). `listing_playlist_ids()` descarta nome vazio; sem isso o pre-check acusou 175 vinculos falsos contra 4 reais.
 - **Vinculos novos/removidos** sao calculados contra `playlists_cliente`. O cliente alterado e recoletado inteiro (`/clientes/edit` + `/clientes/info`), entao o vinculo removido desaparece.
 - **Remocoes de cliente tem duas travas**: listagem incompleta (`--max-pages`, pagina vazia, loop) nao apaga nada; e mais de 10% da base (minimo 20) exige `--allow-mass-removal`. `playlist_clientes` nao tem FK, entao e limpo junto.
-- **`playlist_falhas` agora persiste no `meta`** com timestamp; `--playlist-failure-ttl` (24h padrao) pula a playlist que falhou recentemente. O `retry_missing_playlists` nao aplica o TTL as falhas da execucao atual (elas ganham a segunda tentativa).
+- **`playlist_falhas` agora persiste no `meta`** com timestamp; `--playlist-failure-ttl` (168h/7 dias padrao) pula a playlist que falhou recentemente. O `retry_missing_playlists` nao aplica o TTL as falhas da execucao atual (elas ganham a segunda tentativa).
 - **`scripts/export-musicdelivery.js`** exporta o Neon para o SQLite antes da extracao (o schema e criado pelo `--init-db` do Python). E o que da base ao modo incremental no CI. `scripts/import-musicdelivery.js` continua fazendo TRUNCATE + reload (a preservacao de detalhe existente segue valendo).
 - Workflow: input `modo` (incremental padrao / completo). Incremental exporta do Neon -> roda `--incremental` -> importa. Completo roda `--refresh` sem exportar.
 - `md_execucoes` ganhou `clientes_atualizados` (schema + importador). `md_meta.precheck_ultimo` guarda o resumo do ultimo plano para uma futura exibicao no painel.
 - **Interface: dois botoes.** "Complementar" (`run-md-btn`) envia `inputs: { modo: "incremental" }` e "Completa (Full)" (`run-md-full-btn`) envia `modo: "completo"`; a API ja repassa `body.inputs` como `client_payload`. O workflow le `client_payload.modo` e o `run-name` mostra o modo. Cache do `app.js` foi para `?v=26` e o CSS para `?v=2`.
-- **Primeira execucao incremental real (30/11, run 125733050509):** 20 paginas, 573 clientes, 0 novos/alterados, 10 playlists pendentes; gastou ~10 min so no retry das 10 quebradas e importou 573/5349/626/5173 sem erro. O `playlist_falhas` ficou gravado no Neon; a proxima roda em ~7 s. **Se rodar 1x por dia, o TTL de 24h pode expirar entre as execucoes** — para uso diario, subir `--playlist-failure-ttl` para 72h/168h.
+- **Primeira execucao incremental real (30/11, run 125733050509):** 20 paginas, 573 clientes, 0 novos/alterados, 10 playlists pendentes; gastou ~10 min so no retry das 10 quebradas e importou 573/5349/626/5173 sem erro. O `playlist_falhas` ficou gravado no Neon; a proxima roda em ~7 s. **O TTL padrao e 168h (7 dias)** para que execucoes seguidas (a cada 1-3 dias) nao repitam o custo das 10 quebradas; a playlist e tentada de novo uma vez por semana.
