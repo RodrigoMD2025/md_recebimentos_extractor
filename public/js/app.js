@@ -1096,18 +1096,26 @@ async function triggerWorkflowContratos() {
 // ── Clientes MD: disparo + monitor ──
 let mdMonitorTimer = null;
 
-async function triggerWorkflowMD() {
-  const btn = document.getElementById("run-md-btn");
+async function triggerWorkflowMD(modo = "incremental") {
+  const completo = modo === "completo";
+  const btn = document.getElementById(completo ? "run-md-full-btn" : "run-md-btn");
+  const outroBtn = document.getElementById(completo ? "run-md-btn" : "run-md-full-btn");
   const errorEl = document.getElementById("error-monitor-md");
   if (btn) btn.disabled = true;
+  if (outroBtn) outroBtn.disabled = true;
   if (errorEl) { errorEl.classList.add("hidden"); errorEl.innerHTML = ""; }
 
   try {
     await githubApiFetch("/api/github-dispatch-musicdelivery", {
       method: "POST",
-      body: { ref: "main", inputs: {} },
+      body: { ref: "main", inputs: { modo } },
     });
-    toast("Extração de Clientes MD iniciada! 🚀", "success");
+    toast(
+      completo
+        ? "Extração completa de Clientes MD iniciada! 🚀"
+        : "Extração complementar de Clientes MD iniciada! 🚀",
+      "success",
+    );
     startMDMonitor();
   } catch (err) {
     const msg = err.message || "Erro desconhecido";
@@ -1126,6 +1134,7 @@ async function triggerWorkflowMD() {
     }
   } finally {
     if (btn) btn.disabled = false;
+    if (outroBtn) outroBtn.disabled = false;
   }
 }
 

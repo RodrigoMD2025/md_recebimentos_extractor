@@ -468,6 +468,20 @@ td { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: n
 .run-action-btn-green:hover:not(:disabled) {
     box-shadow: 0 8px 20px rgba(5,150,105,.38);
 }
+.run-action-btn-green-outline {
+    background: transparent;
+    color: #047857;
+    border: 1.5px solid #10b981;
+    box-shadow: none;
+}
+.run-action-btn-green-outline:hover:not(:disabled) {
+    background: rgba(16,185,129,.08);
+    box-shadow: 0 6px 16px rgba(5,150,105,.18);
+}
+.dark .run-action-btn-green-outline {
+    color: #34d399;
+    border-color: #059669;
+}
 
 .run-status-bar {
     transition: border-color .2s ease, box-shadow .2s ease;

@@ -1,5 +1,5 @@
 name: Clientes MD
-run-name: "Clientes MD - Extração de clientes e playlists"
+run-name: "Clientes MD - ${{ github.event.inputs.modo || github.event.client_payload.modo || 'incremental' }}"
 
 on:
   workflow_dispatch:
