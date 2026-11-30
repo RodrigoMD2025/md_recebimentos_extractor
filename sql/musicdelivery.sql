@@ -158,3 +158,6 @@ CREATE TABLE IF NOT EXISTS md_meta (
 
 -- Migração: a data de criação da playlist passou a vir da listagem /playlists.
 ALTER TABLE md_playlist_detalhes ADD COLUMN IF NOT EXISTS data_criacao TEXT;
+
+-- Migração: contador de clientes atualizados no modo incremental.
+ALTER TABLE md_execucoes ADD COLUMN IF NOT EXISTS clientes_atualizados INTEGER DEFAULT 0;

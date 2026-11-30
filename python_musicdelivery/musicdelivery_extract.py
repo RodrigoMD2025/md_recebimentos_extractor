@@ -41,7 +41,7 @@ import sqlite3
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urljoin, urlparse
@@ -258,6 +258,7 @@ CREATE TABLE IF NOT EXISTS execucoes (
     finalizado_em    TEXT,
     paginas          INTEGER DEFAULT 0,
     clientes_novos   INTEGER DEFAULT 0,
+    clientes_atualizados INTEGER DEFAULT 0,
     clientes_pulados INTEGER DEFAULT 0,
     erros            INTEGER DEFAULT 0,
     status           TEXT NOT NULL DEFAULT 'em_execucao',
@@ -314,6 +315,9 @@ def open_db(path: Path) -> sqlite3.Connection:
     colunas = {row[1] for row in conn.execute("PRAGMA table_info(playlists_detalhes)")}
     if "data_criacao" not in colunas:
         conn.execute("ALTER TABLE playlists_detalhes ADD COLUMN data_criacao TEXT")
+    colunas_exec = {row[1] for row in conn.execute("PRAGMA table_info(execucoes)")}
+    if "clientes_atualizados" not in colunas_exec:
+        conn.execute("ALTER TABLE execucoes ADD COLUMN clientes_atualizados INTEGER DEFAULT 0")
     conn.commit()
     return conn
 
@@ -678,6 +682,300 @@ def count_listing_pages(html: str) -> int:
     if not offsets:
         return 1
     return max(offsets) // LISTING_PAGE_SIZE + 1
+
+
+# ---------------------------------------------------------------------------
+# Pré-check: o que mudou desde a última carga (somente listagem)
+# ---------------------------------------------------------------------------
+
+# Colunas do SQLite que vêm da listagem. São as únicas que dá para comparar
+# sem abrir a ficha do cliente.
+LISTING_FIELD_MAP = {
+    "nome_listagem": "nome",
+    "responsavel_listagem": "responsavel",
+    "playlists_listagem": "playlists_text",
+    "forma_envio_listagem": "forma_envio",
+    "observacoes_listagem": "observacoes",
+    "status_listagem": "status",
+}
+
+
+def fetch_client_listing(
+    scraper: MusicDeliveryClient,
+    max_pages: int | None = None,
+) -> tuple[dict[int, dict[str, Any]], int, bool]:
+    """Lê a listagem inteira de clientes sem abrir ficha nem playlist.
+
+    A listagem já traz as playlists relacionadas de cada cliente, então é
+    suficiente para detectar cliente novo, vínculo novo/removido e mudança
+    nos campos que aparecem nela.
+    """
+    url: str | None = BASE_URL + "/clientes"
+    clients: dict[int, dict[str, Any]] = {}
+    pages = 0
+    complete = False
+    visited: set[str] = set()
+    while url:
+        if max_pages and pages >= max_pages:
+            break
+        if url in visited:
+            log.warning("URL de página repetida; encerrando a listagem: %s", url)
+            break
+        visited.add(url)
+        response = scraper.get(url)
+        page_clients, next_url = parse_listing_page(response.text, url)
+        pages += 1
+        for client in page_clients:
+            clients[client["id"]] = client
+        log.info("Pré-check: página %d, %d cliente(s).", pages, len(page_clients))
+        if not page_clients:
+            break
+        url = next_url
+        if url is None:
+            complete = True
+    return clients, pages, complete
+
+
+def listing_playlist_ids(listing: dict[str, Any]) -> set[int]:
+    """Playlists da listagem, descartando as linhas vazias/duplicadas.
+
+    A célula "Playlists Relacionadas" repete linhas em branco para alguns
+    clientes (ex.: o mesmo id sem nome duas vezes). Elas não são vínculo e,
+    se entrarem na comparação, viram centenas de falsos positivos.
+    """
+    return {
+        int(item["playlist_id"])
+        for item in (listing.get("playlists") or [])
+        if item.get("playlist_id") and (item.get("nome") or "").strip()
+    }
+
+
+def build_precheck_plan(
+    conn: sqlite3.Connection,
+    listing_clients: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
+    """Compara a listagem com o SQLite e devolve o plano de complemento."""
+    db_clients = {
+        int(row[0]): {
+            "nome_listagem": row[1],
+            "responsavel_listagem": row[2],
+            "playlists_listagem": row[3],
+            "forma_envio_listagem": row[4],
+            "observacoes_listagem": row[5],
+            "status_listagem": row[6],
+        }
+        for row in conn.execute(
+            "SELECT id, nome_listagem, responsavel_listagem, playlists_listagem, "
+            "forma_envio_listagem, observacoes_listagem, status_listagem "
+            "FROM clientes"
+        )
+    }
+    db_links: dict[int, set[int]] = {}
+    for cid, pid in conn.execute(
+        "SELECT cliente_id, playlist_id FROM playlists_cliente "
+        "WHERE playlist_id IS NOT NULL"
+    ):
+        db_links.setdefault(int(cid), set()).add(int(pid))
+
+    detalhes = {
+        int(row[0])
+        for row in conn.execute(
+            "SELECT playlist_id FROM playlists_detalhes WHERE titulo IS NOT NULL"
+        )
+    }
+    todos_vinculos: set[int] = set()
+    for listing in listing_clients.values():
+        todos_vinculos |= listing_playlist_ids(listing)
+
+    novos = sorted(set(listing_clients) - set(db_clients))
+    removidos = sorted(set(db_clients) - set(listing_clients))
+    alterados: list[int] = []
+    campos: dict[str, list[int]] = {col: [] for col in LISTING_FIELD_MAP}
+    for cid in sorted(set(listing_clients) & set(db_clients)):
+        mudou = False
+        if listing_playlist_ids(listing_clients[cid]) != db_links.get(cid, set()):
+            mudou = True
+        for coluna, chave in LISTING_FIELD_MAP.items():
+            antes = (db_clients[cid].get(coluna) or "").strip()
+            agora = (listing_clients[cid].get(chave) or "").strip()
+            if antes != agora:
+                campos[coluna].append(cid)
+                mudou = True
+        if mudou:
+            alterados.append(cid)
+
+    alvo = sorted(set(novos) | set(alterados))
+    referenciadas_alvo: set[int] = set()
+    for cid in alvo:
+        referenciadas_alvo |= listing_playlist_ids(listing_clients[cid])
+    playlists_novas = sorted(referenciadas_alvo - detalhes)
+
+    vinculos_novos = sorted(
+        [cid, pid]
+        for cid in alvo
+        for pid in (listing_playlist_ids(listing_clients[cid]) - db_links.get(cid, set()))
+    )
+    vinculos_removidos = sorted(
+        [cid, pid]
+        for cid in alvo
+        for pid in (db_links.get(cid, set()) - listing_playlist_ids(listing_clients[cid]))
+    )
+
+    return {
+        "clientes_total_listagem": len(listing_clients),
+        "clientes_base": len(db_clients),
+        "clientes_novos": novos,
+        "clientes_removidos": removidos,
+        "clientes_alterados": alterados,
+        "campos_alterados": {k: v for k, v in campos.items() if v},
+        "clientes_alvo": alvo,
+        "vinculos_novos": vinculos_novos,
+        "vinculos_removidos": vinculos_removidos,
+        "playlists_novas": playlists_novas,
+        "playlists_sem_detalhe": sorted(todos_vinculos - detalhes),
+    }
+
+
+def write_precheck_plan(path: Path | None, plan: dict[str, Any]) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def log_precheck_plan(plan: dict[str, Any]) -> None:
+    log.info("Pré-check: %d cliente(s) na listagem.", plan["clientes_total_listagem"])
+    log.info("  Clientes novos       : %d %s", len(plan["clientes_novos"]), plan["clientes_novos"][:10])
+    log.info("  Clientes removidos   : %d %s", len(plan["clientes_removidos"]), plan["clientes_removidos"][:10])
+    log.info("  Clientes alterados   : %d %s", len(plan["clientes_alterados"]), plan["clientes_alterados"][:10])
+    for campo, ids in plan["campos_alterados"].items():
+        log.info("    %s: %d %s", campo, len(ids), ids[:10])
+    log.info("  Vínculos novos       : %d %s", len(plan["vinculos_novos"]), plan["vinculos_novos"][:10])
+    log.info("  Vínculos removidos   : %d %s", len(plan["vinculos_removidos"]), plan["vinculos_removidos"][:10])
+    log.info("  Playlists novas      : %d %s", len(plan["playlists_novas"]), plan["playlists_novas"][:10])
+    log.info(
+        "  Playlists sem detalhe: %d %s",
+        len(plan["playlists_sem_detalhe"]), plan["playlists_sem_detalhe"][:10],
+    )
+
+
+def pending_playlist_ids(
+    conn: sqlite3.Connection,
+    plan: dict[str, Any],
+    ttl_hours: float,
+) -> list[int]:
+    """Playlists sem detalhe que ainda vale tentar nesta execução.
+
+    As que falharam há menos de `ttl_hours` ficam de fora: a origem devolve
+    HTTP 500 há dias e cada tentativa custa dezenas de segundos.
+    """
+    recentes = recent_playlist_failures(load_playlist_failures(conn), ttl_hours)
+    return [pid for pid in plan["playlists_sem_detalhe"] if pid not in recentes]
+
+
+def apply_precheck_removals(
+    conn: sqlite3.Connection,
+    plan: dict[str, Any],
+    allow_mass_removal: bool,
+) -> int:
+    """Apaga do SQLite os clientes que sumiram da listagem.
+
+    A listagem é a fonte da verdade, mas apagar em massa é o pior erro
+    possível (basta uma página vazia). Acima de 10% da base (mínimo 20) nada
+    é apagado sem --allow-mass-removal.
+    """
+    removidos = [int(cid) for cid in plan.get("clientes_removidos") or []]
+    if not removidos:
+        return 0
+    # Listagem interrompida (página vazia, loop, --max-pages) não prova que o
+    # cliente sumiu: apagar aqui seria o pior erro possível.
+    if not plan.get("listagem_completa", True):
+        plan["remocoes_bloqueadas"] = True
+        log.warning(
+            "Pré-check: listagem incompleta; %d remoção(ões) ignorada(s).",
+            len(removidos),
+        )
+        return 0
+    base = int(plan.get("clientes_base") or 0)
+    limite = max(20, int(base * 0.10))
+    if len(removidos) > limite and not allow_mass_removal:
+        plan["remocoes_bloqueadas"] = True
+        log.warning(
+            "Pré-check: %d cliente(s) sumiram da listagem (limite %d). "
+            "Nada foi apagado; use --allow-mass-removal se for real.",
+            len(removidos), limite,
+        )
+        return 0
+    conn.executemany("DELETE FROM clientes WHERE id = ?", [(cid,) for cid in removidos])
+    # playlist_clientes não tem FK para clientes; limpa o lado playlist também.
+    conn.executemany(
+        "DELETE FROM playlist_clientes WHERE cliente_id = ?",
+        [(cid,) for cid in removidos],
+    )
+    conn.commit()
+    plan["clientes_removidos_apagados"] = len(removidos)
+    log.info(
+        "Pré-check: %d cliente(s) removido(s) da base: %s",
+        len(removidos), removidos[:10],
+    )
+    return len(removidos)
+
+
+def save_precheck_meta(conn: sqlite3.Connection, plan: dict[str, Any]) -> None:
+    """Guarda um resumo do pré-check no meta (chega ao Neon na importação)."""
+    resumo = {
+        "gerado_em": plan.get("gerado_em"),
+        "modo": plan.get("modo"),
+        "paginas": plan.get("paginas"),
+        "clientes_total": plan.get("clientes_total_listagem"),
+        "clientes_novos": len(plan.get("clientes_novos") or []),
+        "clientes_removidos": len(plan.get("clientes_removidos") or []),
+        "clientes_alterados": len(plan.get("clientes_alterados") or []),
+        "vinculos_novos": len(plan.get("vinculos_novos") or []),
+        "vinculos_removidos": len(plan.get("vinculos_removidos") or []),
+        "playlists_novas": len(plan.get("playlists_novas") or []),
+        "playlists_sem_detalhe": len(plan.get("playlists_sem_detalhe") or []),
+        "playlists_pendentes": len(plan.get("playlists_pendentes") or []),
+        "nada_a_fazer": bool(plan.get("nada_a_fazer")),
+    }
+    conn.execute(
+        "INSERT INTO meta (chave, valor) VALUES ('precheck_ultimo', ?) "
+        "ON CONFLICT(chave) DO UPDATE SET valor=excluded.valor",
+        (json.dumps(resumo, ensure_ascii=False),),
+    )
+    conn.commit()
+
+
+def compute_precheck(
+    args: argparse.Namespace,
+    scraper: MusicDeliveryClient,
+    conn: sqlite3.Connection,
+) -> tuple[dict[str, Any], dict[int, dict[str, Any]], int]:
+    """Lê a listagem e monta o plano do que precisa ser complementado."""
+    listing_clients, pages, complete = fetch_client_listing(scraper, args.max_pages)
+    plan = build_precheck_plan(conn, listing_clients)
+    plan["gerado_em"] = utc_now()
+    plan["paginas"] = pages
+    plan["listagem_completa"] = complete
+    plan["modo"] = "incremental" if getattr(args, "incremental", False) else "completo"
+    plan["playlists_pendentes"] = (
+        []
+        if getattr(args, "skip_playlist_details", False)
+        else pending_playlist_ids(conn, plan, getattr(args, "playlist_failure_ttl", 24.0))
+    )
+    plan["nada_a_fazer"] = (
+        not plan["clientes_alvo"]
+        and not plan["clientes_removidos"]
+        and not plan["playlists_pendentes"]
+    )
+    write_precheck_plan(getattr(args, "precheck_file", None), plan)
+    log_precheck_plan(plan)
+    log.info(
+        "Pré-check: nada a fazer=%s (%d cliente(s) alvo, %d playlist(s) pendente(s)).",
+        "sim" if plan["nada_a_fazer"] else "não",
+        len(plan["clientes_alvo"]), len(plan["playlists_pendentes"]),
+    )
+    return plan, listing_clients, pages
 
 
 def parse_detail_page(html: str, listing: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1066,18 +1364,33 @@ def parse_playlists_listing_page(html: str) -> dict[int, str]:
 def collect_playlist_creation_dates(
     scraper: MusicDeliveryClient,
     conn: sqlite3.Connection,
+    only_missing: bool = False,
 ) -> tuple[int, int]:
     """Lê a listagem /playlists e grava a data de criação de cada playlist.
 
     A data de criação não aparece em /playlists/edit/<id>, só na listagem, que
     é paginada de 30 em 30 e ordenada do id mais novo para o mais antigo.
+    No modo incremental (`only_missing`) só interessa a playlist que ainda
+    não tem data: percorrer a listagem inteira para reconfirmar as outras
+    seria o mesmo custo da extração completa.
     """
-    alvo = {
-        int(row[0])
-        for row in conn.execute(
-            "SELECT DISTINCT playlist_id FROM playlists_cliente WHERE playlist_id IS NOT NULL"
-        )
-    }
+    if only_missing:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT pc.playlist_id
+              FROM playlists_cliente pc
+              LEFT JOIN playlists_detalhes pd ON pd.playlist_id = pc.playlist_id
+             WHERE pc.playlist_id IS NOT NULL
+               AND (pd.playlist_id IS NULL OR pd.data_criacao IS NULL
+                    OR trim(pd.data_criacao) = '')
+            """
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT DISTINCT playlist_id FROM playlists_cliente "
+            "WHERE playlist_id IS NOT NULL"
+        ).fetchall()
+    alvo = {int(row[0]) for row in rows}
     if not alvo:
         return (0, 0)
 
@@ -1131,8 +1444,10 @@ def collect_playlist_creation_dates(
 class Summary:
     pages: int = 0
     new_clients: int = 0
+    updated: int = 0
     skipped: int = 0
     errors: int = 0
+    unchanged: int = 0
     started_at: str = ""
 
 
@@ -1163,7 +1478,7 @@ class ProgressReporter:
             "etapa": self.etapa,
             "pagina": self.pagina,
             "paginas_total": self.paginas_total,
-            "clientes_feitos": self.summary.new_clients + self.summary.skipped + self.summary.errors,
+            "clientes_feitos": self.summary.new_clients + self.summary.updated + self.summary.skipped + self.summary.errors,
             "clientes_total": self.clientes_total,
             "clientes_pulados": self.summary.skipped,
             "erros": self.summary.errors,
@@ -1189,6 +1504,7 @@ def scrape_client(
     include_playlist_details: bool,
     playlist_cache: dict[int, tuple[dict[str, Any], list[dict[str, Any]]]],
     playlist_falhas: set[int] | None = None,
+    detail_filter: set[int] | None = None,
 ) -> dict[str, Any]:
     client_id = listing["id"]
     warnings: list[str] = []
@@ -1218,6 +1534,11 @@ def scrape_client(
         for playlist in playlists:
             playlist_id = playlist.get("playlist_id")
             if not playlist_id:
+                continue
+            # Modo incremental: só abre a playlist que ainda não tem detalhe.
+            # As demais já estão no SQLite (exportado do Neon) e não devem ser
+            # relidas: a origem vem apagando título/ISRC de músicas antigas.
+            if detail_filter is not None and playlist_id not in detail_filter:
                 continue
             # Uma playlist que já falhou nesta execução não é tentada de novo
             # para cada cliente que a usa: a origem costuma devolver 500 fixo,
@@ -1254,14 +1575,75 @@ def scrape_client(
     return rec
 
 
+def load_playlist_failures(conn: sqlite3.Connection) -> dict[int, str]:
+    """Falhas de playlists persistidas no meta (sobrevivem entre execuções)."""
+    row = conn.execute(
+        "SELECT valor FROM meta WHERE chave = 'playlist_falhas'"
+    ).fetchone()
+    if not row or not row[0]:
+        return {}
+    try:
+        data = json.loads(row[0])
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    failures: dict[int, str] = {}
+    for key, value in data.items():
+        try:
+            failures[int(key)] = str(value)
+        except (TypeError, ValueError):
+            continue
+    return failures
+
+
+def save_playlist_failures(conn: sqlite3.Connection, failures: dict[int, str]) -> None:
+    payload = json.dumps(
+        {str(k): v for k, v in sorted(failures.items())}, ensure_ascii=False
+    )
+    conn.execute(
+        "INSERT INTO meta (chave, valor) VALUES ('playlist_falhas', ?) "
+        "ON CONFLICT(chave) DO UPDATE SET valor=excluded.valor",
+        (payload,),
+    )
+    conn.commit()
+
+
+def recent_playlist_failures(failures: dict[int, str], ttl_hours: float) -> set[int]:
+    """Ids que falharam há menos de `ttl_hours` (0 desliga o TTL)."""
+    if ttl_hours <= 0:
+        return set()
+    limite = datetime.now(timezone.utc) - timedelta(hours=ttl_hours)
+    recentes: set[int] = set()
+    for playlist_id, timestamp in failures.items():
+        try:
+            quando = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if quando.tzinfo is None:
+            quando = quando.replace(tzinfo=timezone.utc)
+        if quando >= limite:
+            recentes.add(playlist_id)
+    return recentes
+
+
 def retry_missing_playlists(
     scraper: MusicDeliveryClient,
     conn: sqlite3.Connection,
     *,
     attempts: int = 2,
     delay: float = 0.8,
+    ttl_hours: float = 24.0,
+    current_failures: set[int] | None = None,
 ) -> tuple[int, int]:
-    """Recupera playlists referenciadas que ficaram sem detalhe na coleta."""
+    """Recupera playlists referenciadas que ficaram sem detalhe na coleta.
+
+    O TTL evita gastar ~1 min por playlist que a origem devolve 500 há dias.
+    Falhas da execução atual (`current_failures`) não entram no TTL: elas
+    ainda ganham a segunda tentativa desta rodada.
+    """
+    failures = load_playlist_failures(conn)
+    recentes = recent_playlist_failures(failures, ttl_hours) - set(current_failures or ())
     rows = conn.execute(
         """
         SELECT DISTINCT pc.playlist_id
@@ -1272,9 +1654,15 @@ def retry_missing_playlists(
          ORDER BY pc.playlist_id
         """
     ).fetchall()
-    missing = [int(row[0]) for row in rows]
+    missing = [int(row[0]) for row in rows if int(row[0]) not in recentes]
+    if recentes:
+        log.info(
+            "Playlists: %d falha(s) recente(s) ignorada(s) (TTL %.0fh).",
+            len(recentes), ttl_hours,
+        )
     if not missing:
         log.info("Playlists: nenhuma ausente para recuperar.")
+        save_playlist_failures(conn, failures)
         return (0, 0)
 
     log.info("Playlists: recuperando %d sem detalhe...", len(missing))
@@ -1291,6 +1679,7 @@ def retry_missing_playlists(
                 detalhe["coletado_em"] = utc_now()
                 with conn:
                     save_playlist_detail(conn, playlist_id, detalhe, vinculos)
+                failures.pop(playlist_id, None)
                 recuperadas += 1
                 log.info(
                     "  playlist %s recuperada (%d músicas, %d vínculos).",
@@ -1302,6 +1691,7 @@ def retry_missing_playlists(
             except Exception as exc:
                 if attempt >= attempts:
                     falhas += 1
+                    failures[playlist_id] = utc_now()
                     log.warning(
                         "  playlist %s: falhou após %d tentativas: %s",
                         playlist_id, attempts, exc,
@@ -1310,6 +1700,7 @@ def retry_missing_playlists(
                     log.debug("  playlist %s: tentativa %d falhou: %s", playlist_id, attempt, exc)
                     time.sleep(delay * attempt)
         time.sleep(delay)
+    save_playlist_failures(conn, failures)
     log.info("Playlists: %d recuperada(s), %d falha(s).", recuperadas, falhas)
     return (recuperadas, falhas)
 
@@ -1327,91 +1718,159 @@ def run(
     execution_id = int(cursor.lastrowid)
     conn.commit()
 
+    incremental = bool(getattr(args, "incremental", False))
+    precheck_wanted = incremental or args.precheck or args.skip_if_unchanged
+    plan: dict[str, Any] | None = None
+    listing_clients: dict[int, dict[str, Any]] | None = None
+    precheck_pages = 0
+    alvo: set[int] = set()
+    novos: set[int] = set()
+    detail_filter: set[int] | None = None
+
     completed = set() if args.refresh else load_completed(conn)
     playlist_cache: dict[int, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
     playlist_falhas: set[int] = set()
     progresso = ProgressReporter(getattr(args, "progress_file", None), summary, execution_id)
-    progresso.etapa = "clientes"
+    progresso.etapa = "precheck" if precheck_wanted else "clientes"
     progresso.write()
+
+    # Fase 1: a listagem inteira (20 páginas, ~6 s) já revela cliente novo,
+    # vínculo novo/removido e mudança nos campos que aparecem nela. Só vale
+    # abrir ficha/playlist de quem mudou.
+    if precheck_wanted:
+        try:
+            plan, listing_clients, precheck_pages = compute_precheck(args, scraper, conn)
+        except AuthError:
+            raise
+        except Exception as exc:
+            if incremental:
+                raise
+            log.warning("Pré-check falhou (%s); seguindo com a extração completa.", exc)
+            plan = None
+            listing_clients = None
+        if plan is not None:
+            alvo = set(plan["clientes_alvo"])
+            novos = set(plan["clientes_novos"])
+            detail_filter = set(plan["playlists_pendentes"])
+            apply_precheck_removals(conn, plan, args.allow_mass_removal)
+            save_precheck_meta(conn, plan)
+
     visited_pages: set[str] = set()
     page_url: str | None = BASE_URL + "/clientes"
     stop_reason = "fim da paginação"
     final_status = "erro"
 
+    def handle_listing(listing: dict[str, Any]) -> bool:
+        """Processa um cliente da listagem; False encerra a varredura."""
+        nonlocal stop_reason
+        client_id = int(listing["id"])
+        if incremental:
+            if client_id not in alvo:
+                summary.unchanged += 1
+                return True
+        elif client_id in completed:
+            summary.skipped += 1
+            log.debug("Cliente %s já coletado; pulando.", client_id)
+            return True
+        if args.max_clients and (summary.new_clients + summary.updated) >= args.max_clients:
+            stop_reason = f"limite de {args.max_clients} cliente(s) novo(s)"
+            return False
+
+        display_name = listing.get("nome") or f"id {client_id}"
+        started = time.monotonic()
+        try:
+            scrape_client(
+                scraper, conn, listing,
+                include_playlists=not args.skip_playlists,
+                include_playlist_details=not args.skip_playlist_details,
+                playlist_cache=playlist_cache,
+                playlist_falhas=playlist_falhas,
+                detail_filter=detail_filter,
+            )
+        except AuthError:
+            raise
+        except Exception as exc:
+            summary.errors += 1
+            log.error(
+                "Falha no cliente %s (%s): %s",
+                client_id, display_name[:80], exc,
+            )
+            log.debug("Detalhes da falha:", exc_info=True)
+            return True
+
+        completed.add(client_id)
+        if plan is not None and incremental and client_id not in novos:
+            summary.updated += 1
+        else:
+            summary.new_clients += 1
+        elapsed = time.monotonic() - started
+        log.info(
+            "[%d] id=%s %s (%.1fs)",
+            summary.new_clients + summary.updated, client_id, display_name[:90], elapsed,
+        )
+        progresso.playlists_ok = len(playlist_cache)
+        progresso.playlists_falhas = len(playlist_falhas)
+        progresso.write()
+        return True
+
     try:
-        while page_url:
-            if args.max_pages and summary.pages >= args.max_pages:
-                stop_reason = f"limite de {args.max_pages} página(s)"
-                break
-            if page_url in visited_pages:
-                stop_reason = "paginação repetida (proteção contra loop)"
-                log.warning("URL de página repetida; encerrando: %s", page_url)
-                break
-            visited_pages.add(page_url)
-
-            summary.pages += 1
-            log.info("Página %d: %s", summary.pages, page_url)
-            response = scraper.get(page_url)
-            page_clients, next_url = parse_listing_page(response.text, page_url)
-            if summary.pages == 1:
-                progresso.paginas_total = count_listing_pages(response.text)
-                progresso.clientes_total = progresso.paginas_total * LISTING_PAGE_SIZE
-            progresso.pagina = summary.pages
+        if plan is not None and args.skip_if_unchanged and not alvo:
+            summary.unchanged = len(listing_clients or {})
+            summary.pages = precheck_pages
+            if detail_filter:
+                stop_reason = "sem clientes alvo; retentando playlists pendentes"
+                final_status = "concluida"
+            else:
+                stop_reason = "nada a complementar (pré-check)"
+                final_status = "sem_alteracoes"
+            log.info("Pré-check sem clientes alvo; pulando a coleta de clientes.")
+        elif plan is not None and incremental:
+            summary.pages = precheck_pages
+            progresso.paginas_total = precheck_pages
+            progresso.clientes_total = len(alvo)
+            progresso.pagina = precheck_pages
             progresso.write()
-            log.info("  %d cliente(s) encontrado(s) na página.", len(page_clients))
-
-            if not page_clients:
-                stop_reason = "página sem clientes"
-                break
-
-            for listing in page_clients:
-                if args.max_clients and summary.new_clients >= args.max_clients:
-                    stop_reason = f"limite de {args.max_clients} cliente(s) novo(s)"
+            for listing in (listing_clients or {}).values():
+                if not handle_listing(listing):
                     break
-                client_id = listing["id"]
-                if client_id in completed:
-                    summary.skipped += 1
-                    log.debug("Cliente %s já coletado; pulando.", client_id)
-                    continue
+            stop_reason = "pré-check concluído"
+            final_status = "concluida_com_erros" if summary.errors else "concluida"
+        else:
+            while page_url:
+                if args.max_pages and summary.pages >= args.max_pages:
+                    stop_reason = f"limite de {args.max_pages} página(s)"
+                    break
+                if page_url in visited_pages:
+                    stop_reason = "paginação repetida (proteção contra loop)"
+                    log.warning("URL de página repetida; encerrando: %s", page_url)
+                    break
+                visited_pages.add(page_url)
 
-                display_name = listing.get("nome") or f"id {client_id}"
-                started = time.monotonic()
-                try:
-                    scrape_client(
-                        scraper, conn, listing,
-                        include_playlists=not args.skip_playlists,
-                        include_playlist_details=not args.skip_playlist_details,
-                        playlist_cache=playlist_cache,
-                        playlist_falhas=playlist_falhas,
-                    )
-                except AuthError:
-                    raise
-                except Exception as exc:
-                    summary.errors += 1
-                    log.error(
-                        "Falha no cliente %s (%s): %s",
-                        client_id, display_name[:80], exc,
-                    )
-                    log.debug("Detalhes da falha:", exc_info=True)
-                    continue
-
-                completed.add(client_id)
-                summary.new_clients += 1
-                elapsed = time.monotonic() - started
-                log.info(
-                    "[%d] id=%s %s (%.1fs)",
-                    summary.new_clients, client_id, display_name[:90], elapsed,
-                )
-                progresso.playlists_ok = len(playlist_cache)
-                progresso.playlists_falhas = len(playlist_falhas)
+                summary.pages += 1
+                log.info("Página %d: %s", summary.pages, page_url)
+                response = scraper.get(page_url)
+                page_clients, next_url = parse_listing_page(response.text, page_url)
+                if summary.pages == 1:
+                    progresso.paginas_total = count_listing_pages(response.text)
+                    progresso.clientes_total = progresso.paginas_total * LISTING_PAGE_SIZE
+                progresso.pagina = summary.pages
                 progresso.write()
+                log.info("  %d cliente(s) encontrado(s) na página.", len(page_clients))
 
-            if stop_reason.startswith("limite"):
-                break
-            page_url = next_url
-            if page_url is None:
-                stop_reason = "última página"
-        final_status = "concluida_com_erros" if summary.errors else "concluida"
+                if not page_clients:
+                    stop_reason = "página sem clientes"
+                    break
+
+                for listing in page_clients:
+                    if not handle_listing(listing):
+                        break
+
+                if stop_reason.startswith("limite"):
+                    break
+                page_url = next_url
+                if page_url is None:
+                    stop_reason = "última página"
+            final_status = "concluida_com_erros" if summary.errors else "concluida"
     except KeyboardInterrupt:
         stop_reason = "interrompido pelo usuário"
         final_status = "interrompida"
@@ -1422,13 +1881,14 @@ def run(
             """
             UPDATE execucoes
                SET finalizado_em=?, paginas=?, clientes_novos=?,
-                   clientes_pulados=?, erros=?, status=?, mensagem=?
+                   clientes_atualizados=?, clientes_pulados=?, erros=?,
+                   status=?, mensagem=?
              WHERE id=?
             """,
             (
                 finished_at, summary.pages, summary.new_clients,
-                summary.skipped, summary.errors, final_status, stop_reason,
-                execution_id,
+                summary.updated, summary.skipped, summary.errors,
+                final_status, stop_reason, execution_id,
             ),
         )
         conn.execute(
@@ -1449,7 +1909,7 @@ def run(
         progresso.etapa = "datas_playlists"
         progresso.write()
         try:
-            collect_playlist_creation_dates(scraper, conn)
+            collect_playlist_creation_dates(scraper, conn, only_missing=incremental)
         except AuthError:
             raise
         except Exception as exc:
@@ -1459,7 +1919,11 @@ def run(
         progresso.etapa = "retry_playlists"
         progresso.write()
         try:
-            retry_missing_playlists(scraper, conn)
+            retry_missing_playlists(
+                scraper, conn,
+                ttl_hours=args.playlist_failure_ttl,
+                current_failures=playlist_falhas,
+            )
         except AuthError:
             raise
         except Exception as exc:
@@ -1481,7 +1945,9 @@ def run(
     conn.commit()
 
     progresso.etapa = "concluido"
-    progresso.clientes_total = summary.new_clients + summary.skipped + summary.errors
+    progresso.clientes_total = (
+        summary.new_clients + summary.updated + summary.skipped + summary.errors
+    )
     progresso.write()
     return summary
 
@@ -1521,17 +1987,50 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
                         help="Não abre o link de cada playlist (metadados/músicas/vínculos).")
     parser.add_argument("--retry-playlists", action="store_true",
                         help="Ao final, tenta novamente as playlists que ficaram sem detalhe.")
+    parser.add_argument("--playlist-failure-ttl", type=float, default=24.0,
+                        help="Ignora por N horas a playlist que já falhou (0 desliga o TTL).")
+    parser.add_argument("--precheck", action="store_true",
+                        help="Lê a listagem e registra o que mudou antes de extrair.")
+    parser.add_argument("--precheck-only", action="store_true",
+                        help="Só faz o pré-check (somente leitura); não coleta nada.")
+    parser.add_argument("--precheck-file", type=Path, default=None,
+                        help="Grava o plano do pré-check em JSON.")
+    parser.add_argument("--skip-if-unchanged", action="store_true",
+                        help="Com o pré-check sem novidades, pula a coleta de clientes.")
+    parser.add_argument("--incremental", action="store_true",
+                        help="Coleta só os clientes do pré-check e só o detalhe de playlist que falta.")
+    parser.add_argument("--allow-mass-removal", action="store_true",
+                        help="Permite apagar mais de 10%% dos clientes que sumiram da listagem.")
+    parser.add_argument("--init-db", action="store_true",
+                        help="Só cria/atualiza o schema do SQLite e sai (usado pelo export do Neon).")
     parser.add_argument("--progress-file", type=Path, default=None,
                         help="Grava o andamento da execução em JSON (usado pelo painel).")
     parser.add_argument("--log-file", type=Path, default=Path("musicdelivery_extract.log"),
                         help="Arquivo de log (use '-' para desabilitar).")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Exibe mensagens de depuração.")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.precheck_only:
+        args.precheck = True
+    if args.incremental:
+        args.precheck = True
+        args.skip_if_unchanged = True
+    return args
 
 
 def main(argv: Iterable[str] | None = None) -> int:
     args = parse_args(argv)
+
+    if args.init_db:
+        try:
+            conn = open_db(args.db)
+            conn.close()
+        except sqlite3.Error as exc:
+            print(f"ERRO ao criar o schema em {args.db}: {exc}", file=sys.stderr)
+            return 1
+        print(args.db.resolve())
+        return 0
+
     log_path = None if str(args.log_file) == "-" else args.log_file
     setup_logging(log_path, args.verbose)
 
@@ -1583,7 +2082,8 @@ def main(argv: Iterable[str] | None = None) -> int:
 
     log.info("Banco: %s", args.db.resolve())
     log.info(
-        "Coleta: playlists=%s, detalhes das playlists=%s, documentos/configurações=não, delay=%.2fs",
+        "Coleta: modo=%s, playlists=%s, detalhes das playlists=%s, documentos/configurações=não, delay=%.2fs",
+        "incremental" if args.incremental else "completo",
         "sim" if not args.skip_playlists else "não",
         "sim" if not args.skip_playlist_details else "não",
         args.delay,
@@ -1591,6 +2091,14 @@ def main(argv: Iterable[str] | None = None) -> int:
 
     try:
         scraper.login()
+        if args.precheck_only:
+            plan, _clients, pages = compute_precheck(args, scraper, conn)
+            log.info(
+                "Pré-check somente leitura: %d página(s); %s.",
+                pages,
+                "nada a complementar" if plan["nada_a_fazer"] else "há complemento pendente",
+            )
+            return 0
         summary = run(args, scraper, conn)
     except AuthError as exc:
         log.error("Falha de autenticação: %s", exc)
@@ -1608,7 +2116,9 @@ def main(argv: Iterable[str] | None = None) -> int:
     log.info("Resumo")
     log.info("  Páginas percorridas : %d", summary.pages)
     log.info("  Clientes novos      : %d", summary.new_clients)
+    log.info("  Clientes atualizados: %d", summary.updated)
     log.info("  Clientes pulados    : %d", summary.skipped)
+    log.info("  Sem alteração       : %d", summary.unchanged)
     log.info("  Erros               : %d", summary.errors)
     log.info("  Banco               : %s", args.db.resolve())
     log.info("=" * 60)

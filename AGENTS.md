@@ -55,6 +55,8 @@ Fix production app (Recebimentos/Contratos sections), align local server with pr
 ## Next Steps
 - Validar o menu reescrito no navegador em producao.
 - Investigar a extracao: 214 Inativos com `data_termino = 'Não definido'`, 44 contratantes vazios, 2 registros orfaos de R$ 330k.
+- Rodar a primeira execucao incremental real no CI: ela ainda tenta as 10 playlists quebradas (nao ha TTL no Neon); a partir da segunda o TTL de 24h as pula.
+- (Opcional) Exibir `md_meta.precheck_ultimo` no monitor de Clientes MD para mostrar o que a ultima execucao complementou.
 
 ## Critical Context
 - Repo: `RodrigoMD2025/md_recebimentos_extractor` (NOT `md_extractor`).
@@ -144,3 +146,17 @@ order_by=codigo ASC: MD1, MD2, MD3...; invalid order_by cai no default data_term
 - Custo ainda concentrado em poucas playlists: cada tentativa de playlist quebrada custa ~17-35s (connect timeout de 15s + backoff). Para baixar de ~50m, o proximo passo seria encurtar o timeout de conexao ou manter um skip-list de falhas no Neon entre execucoes.
 - **`execucoes.finalizado_em` era escrito no `finally`, antes de `collect_playlist_creation_dates()` e do retry** — a execucao de 30/11 ficou registrada como 40m08s quando o relogio marcava 51m42s. Agora `run()` atualiza `execucoes.finalizado_em` e `meta.ultima_execucao` de novo ao final das duas fases.
 - Producao restaurada em 30/11: 573 clientes, 5349 playlists (3 novas), 626 detalhes (616 com titulo), 5173 vinculos; `coletado_em` de hoje.
+
+## Clientes MD: extracao incremental por pre-check (30/11)
+- **A listagem `/clientes/<offset>` (20 paginas, ~6 s) ja traz os vinculos de playlist de cada cliente**, entao nao e preciso abrir ficha nem playlist para saber o que mudou. Medido em 13 dias (17/11 -> 30/11): 0 clientes novos/removidos, 4 vinculos novos + 1 removido em 3 clientes, 1 playlist nova, 0 alteracoes reais de campo. O pre-check contra a base de 17/11 achou exatamente esses 4+1 em 6,3 s, igual a extracao completa de 50 min.
+- **`--incremental`** = pre-check + coleta so dos clientes em `clientes_alvo` + detalhe so das playlists em `playlists_pendentes`. Execucao sem mudancas: ~7 s (era ~50 min). Com 1 cliente alterado: ~7 s (0,4 s no cliente).
+- **`--precheck-only`** so le a listagem e grava o plano (`--precheck-file`), sem coletar. `--precheck` roda o pre-check antes de uma extracao completa; `--skip-if-unchanged` pula a coleta se o plano estiver vazio.
+- **Campos comparados na listagem**: `nome_listagem`, `responsavel_listagem`, `playlists_listagem`, `forma_envio_listagem`, `observacoes_listagem`, `status_listagem`. Campos que so aparecem na ficha (CNPJ, endereco, banco, datas de contrato) nao sao detectados — por isso o modo completo continua existindo.
+- **A celula de playlists da listagem repete linhas vazias** (ex.: id 8807 sem nome duas vezes). `listing_playlist_ids()` descarta nome vazio; sem isso o pre-check acusou 175 vinculos falsos contra 4 reais.
+- **Vinculos novos/removidos** sao calculados contra `playlists_cliente`. O cliente alterado e recoletado inteiro (`/clientes/edit` + `/clientes/info`), entao o vinculo removido desaparece.
+- **Remocoes de cliente tem duas travas**: listagem incompleta (`--max-pages`, pagina vazia, loop) nao apaga nada; e mais de 10% da base (minimo 20) exige `--allow-mass-removal`. `playlist_clientes` nao tem FK, entao e limpo junto.
+- **`playlist_falhas` agora persiste no `meta`** com timestamp; `--playlist-failure-ttl` (24h padrao) pula a playlist que falhou recentemente. O `retry_missing_playlists` nao aplica o TTL as falhas da execucao atual (elas ganham a segunda tentativa).
+- **`scripts/export-musicdelivery.js`** exporta o Neon para o SQLite antes da extracao (o schema e criado pelo `--init-db` do Python). E o que da base ao modo incremental no CI. `scripts/import-musicdelivery.js` continua fazendo TRUNCATE + reload (a preservacao de detalhe existente segue valendo).
+- Workflow: input `modo` (incremental padrao / completo). Incremental exporta do Neon -> roda `--incremental` -> importa. Completo roda `--refresh` sem exportar.
+- `md_execucoes` ganhou `clientes_atualizados` (schema + importador). `md_meta.precheck_ultimo` guarda o resumo do ultimo plano para uma futura exibicao no painel.
+- Cache do `app.js` nao mudou (`?v=25`): a mudanca e so no extrator/workflow.

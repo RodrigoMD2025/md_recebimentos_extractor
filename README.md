@@ -600,6 +600,20 @@ com `titulo IS NOT NULL` e os reinjeta quando o SQLite traz a playlist vazia (ou
 os vínculos dessas playlists também são preservados. Playlist que funciona normalmente continua
 sendo substituída pelo dado novo — a preservação só cobre o que a coleta não conseguiu reler.
 
+**A extração incremental lê só o que mudou.** A listagem de clientes (`/clientes/<offset>`, 20 páginas)
+já traz os vínculos de playlist e os campos visíveis de cada cliente. O pré-check compara essa
+listagem com a base e monta um plano: clientes novos/alterados, vínculos novos/removidos, playlists
+novas e playlists sem detalhe. Uma execução sem mudanças leva ~7 s (antes: ~50 min); com clientes
+alterados, só eles são recoletados e só as playlists sem detalhe são abertas. O modo `completo`
+(recoleta tudo) continua disponível no `workflow_dispatch` e força uma reconciliação total.
+`--precheck-only` mostra o plano sem coletar nada.
+
+O workflow exporta o estado atual do Neon para o SQLite antes da extração
+(`node scripts/export-musicdelivery.js`), porque o runner nasce vazio. O schema do SQLite é criado
+pelo próprio extrator (`--init-db`). Playlists que falharam ficam registradas em `meta.playlist_falhas`
+com timestamp e são puladas por 24 h (`--playlist-failure-ttl`), o que evita gastar ~1 min por
+playlist que a origem devolve 500 há dias.
+
 ### Progresso, ETA e cronômetro
 
 O GitHub informa apenas em qual *step* o job está, não quantos clientes já foram lidos. Por isso

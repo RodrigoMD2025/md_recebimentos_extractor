@@ -236,8 +236,8 @@ async function main() {
     console.log(`Inseridos ${contatos.length} contatos.`);
 
     await bulkInsert(client, "md_execucoes",
-      ["id","iniciado_em","finalizado_em","paginas","clientes_novos","clientes_pulados","erros","status","mensagem"],
-      execucoes.map((r) => [r.id, parseTs(r.iniciado_em), parseTs(r.finalizado_em), r.paginas, r.clientes_novos, r.clientes_pulados, r.erros, nn(r.status), nn(r.mensagem)])
+      ["id","iniciado_em","finalizado_em","paginas","clientes_novos","clientes_atualizados","clientes_pulados","erros","status","mensagem"],
+      execucoes.map((r) => [r.id, parseTs(r.iniciado_em), parseTs(r.finalizado_em), r.paginas, r.clientes_novos, r.clientes_atualizados ?? 0, r.clientes_pulados, r.erros, nn(r.status), nn(r.mensagem)])
     );
     await bulkInsert(client, "md_meta", ["chave","valor"], metas.map((r) => [r.chave, nn(r.valor)]));
 
