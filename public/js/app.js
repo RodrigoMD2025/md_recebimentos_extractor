@@ -1160,9 +1160,12 @@ function startMDMonitor() {
   let trackedId = null;
   const tick = async () => {
     try {
-      const data = await githubApiFetch("/api/github-runs", {
-        params: { per_page: 5, page: 1, workflow_id: "musicdelivery.yml", include_jobs: "1" },
-      });
+      const [data, progresso] = await Promise.all([
+        githubApiFetch("/api/github-runs", {
+          params: { per_page: 5, page: 1, workflow_id: "musicdelivery.yml", include_jobs: "1" },
+        }),
+        githubApiFetch("/api/md-progresso").catch(() => null),
+      ]);
       const runs = data?.workflow_runs || [];
       let run = trackedId ? runs.find((r) => r.id === trackedId) : null;
       if (!run) {
@@ -1183,16 +1186,60 @@ function startMDMonitor() {
       const etapa = resumo.current_step || (run.status === "queued" ? "Na fila" : "Executando");
       const done = resumo.steps_done;
       const totalSteps = resumo.steps_total;
-      const progresso = done && totalSteps ? ` · etapa ${done}/${totalSteps}` : "";
+      const progressoEtapa = done && totalSteps ? ` · etapa ${done}/${totalSteps}` : "";
       const Finished = Boolean(run.conclusion);
       const concl = String(run.conclusion || "").toLowerCase();
       const cor = Finished ? (concl === "success" ? "text-emerald-600" : "text-rose-600") : "text-emerald-600";
-      const label = Finished ? (concl === "success" ? "Concluído" : `Encerrado: ${run.conclusion}`) : `Em andamento — ${etapa}${progresso}`;
+      const label = Finished ? (concl === "success" ? "Concluído" : `Encerrado: ${run.conclusion}`) : `Em andamento — ${etapa}${progressoEtapa}`;
+
+      // Progresso real da coleta (heartbeat do extrator no Neon). O step do
+      // GitHub diz onde o job está, mas não quantos clientes/playlists já foram.
+      const prog = progresso && progresso.ativo && String(progresso.run_id || "") === String(run.id)
+        ? progresso
+        : null;
+      let barra = "";
+      if (!Finished && prog) {
+        const nomes = {
+          clientes: "Lendo clientes e playlists",
+          datas_playlists: "Coletando datas de criação",
+          retry_playlists: "Retentando playlists com falha",
+          concluido: "Finalizando",
+        };
+        const etapaTxt = nomes[prog.etapa] || prog.etapa || "Coletando";
+        const pct = prog.percentual == null ? 0 : Math.max(0, Math.min(100, prog.percentual));
+        const clientes = prog.clientes_total
+          ? `${prog.clientes_feitos}/${prog.clientes_total} clientes`
+          : `${prog.clientes_feitos} clientes`;
+        const paginas = prog.paginas_total ? `página ${prog.pagina}/${prog.paginas_total}` : "";
+        const playlists = prog.playlists_ok || prog.playlists_falhas
+          ? `${prog.playlists_ok} playlists ok${prog.playlists_falhas ? ` · ${prog.playlists_falhas} com falha` : ""}`
+          : "";
+        const detalhes = [clientes, paginas, playlists].filter(Boolean).join(" · ");
+        const eta = prog.eta_segundos != null ? `~${fmtDuration(prog.eta_segundos * 1000)} restantes` : "calculando ETA…";
+        barra = `
+          <div class="mt-3">
+            <div class="flex items-center justify-between gap-3 text-[11px] text-gray-500 dark:text-gray-400 mb-1.5">
+              <span class="font-medium text-emerald-700 dark:text-emerald-400">${esc(etapaTxt)}</span>
+              <span>${esc(eta)}</span>
+            </div>
+            <div class="h-2 w-full rounded-full bg-gray-100 dark:bg-gray-800 overflow-hidden">
+              <div class="h-full rounded-full bg-emerald-500 transition-all duration-700" style="width:${pct.toFixed(1)}%"></div>
+            </div>
+            <div class="flex items-center justify-between gap-3 text-[11px] text-gray-400 mt-1.5">
+              <span>${esc(detalhes)}</span>
+              <span>${pct.toFixed(1)}%</span>
+            </div>
+          </div>`;
+      } else if (!Finished && !prog && run.status === "in_progress") {
+        barra = `<p class="text-[11px] text-gray-400 mt-2">Aguardando o extrator reportar o progresso…</p>`;
+      }
+
       monitor.innerHTML = `
         <div class="flex items-start justify-between gap-4">
-          <div>
+          <div class="flex-1 min-w-0">
             <p class="text-sm font-semibold ${cor}">Clientes MD #${esc(run.run_number ?? "?")} — ${esc(label)}</p>
             <p class="text-[11px] text-gray-400 mt-1">Decorrido: ${esc(elapsed)}</p>
+            ${barra}
           </div>
           <div class="flex items-center gap-2">
             ${Finished ? `<button onclick="stopMDMonitor();document.getElementById('active-monitor-md').classList.add('hidden')" class="px-3 py-1.5 text-xs border border-gray-200 dark:border-gray-700 rounded-lg">Fechar</button>` : ""}
@@ -2604,8 +2651,11 @@ function toast(msg, type = "info") {
 
 function fmtDuration(ms) {
   if (!ms || ms < 0) return "--";
-  const m = Math.floor(ms / 60000);
-  const s = Math.floor((ms % 60000) / 1000);
+  const total = Math.floor(ms / 1000);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${m}m ${s}s`;
   return m > 0 ? `${m}m ${s}s` : `${s}s`;
 }
 

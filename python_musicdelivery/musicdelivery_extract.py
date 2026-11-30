@@ -50,6 +50,7 @@ import requests
 from bs4 import BeautifulSoup
 
 BASE_URL = "http://sistema.musicdelivery.com.br"
+LISTING_PAGE_SIZE = 30
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -495,9 +496,10 @@ class MusicDeliveryClient:
 
     # -- infraestrutura -----------------------------------------------------
 
-    def _request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
+    def _request(self, method: str, url: str, retries: int | None = None, **kwargs: Any) -> requests.Response:
+        max_retries = self.cfg.retries if retries is None else retries
         last_exc: Exception | None = None
-        for attempt in range(self.cfg.retries + 1):
+        for attempt in range(max_retries + 1):
             self.limiter.wait()
             try:
                 response = self.session.request(
@@ -515,12 +517,12 @@ class MusicDeliveryClient:
                 return response
             except requests.RequestException as exc:
                 last_exc = exc
-                if attempt >= self.cfg.retries:
+                if attempt >= max_retries:
                     break
                 wait = min(30.0, (2 ** attempt) + random.uniform(0.0, 0.7))
                 log.warning(
                     "Falha em %s (%s); nova tentativa em %.1fs (%d/%d)",
-                    url, exc, wait, attempt + 1, self.cfg.retries,
+                    url, exc, wait, attempt + 1, max_retries,
                 )
                 time.sleep(wait)
         assert last_exc is not None
@@ -562,9 +564,9 @@ class MusicDeliveryClient:
         self.logged_in = True
         log.info("Login realizado com sucesso.")
 
-    def get(self, url: str) -> requests.Response:
+    def get(self, url: str, retries: int | None = None) -> requests.Response:
         for attempt in range(2):
-            response = self._request("GET", url)
+            response = self._request("GET", url, retries=retries)
             if not self._is_login_response(response):
                 return response
             if attempt == 0:
@@ -656,6 +658,26 @@ def parse_listing_page(html: str, page_url: str) -> tuple[list[dict[str, Any]], 
                 next_url = urljoin(page_url, href)
                 break
     return clients, next_url
+
+
+def count_listing_pages(html: str) -> int:
+    """Deduz o total de páginas da listagem pelos links da paginação.
+
+    Os links são offsets (/clientes/30, /clientes/60...); o maior offset
+    dividido pelo tamanho da página dá o número da última página.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    pagination = soup.find("ul", class_="pagination")
+    if pagination is None:
+        return 1
+    offsets = []
+    for anchor in pagination.find_all("a", href=True):
+        match = re.search(r"/clientes/(\d+)(?:[?#]|$)", anchor["href"])
+        if match:
+            offsets.append(int(match.group(1)))
+    if not offsets:
+        return 1
+    return max(offsets) // LISTING_PAGE_SIZE + 1
 
 
 def parse_detail_page(html: str, listing: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1114,6 +1136,51 @@ class Summary:
     started_at: str = ""
 
 
+class ProgressReporter:
+    """Retrato do andamento da execução, gravado em JSON a cada etapa.
+
+    O painel lê esse arquivo por um publisher (scripts/publish-...) que faz o
+    upsert no Neon; é o que permite barra de progresso e ETA durante a coleta,
+    já que a API do GitHub só informa em qual *step* a execução está.
+    """
+
+    def __init__(self, path: Path | None, summary: Summary, execution_id: int):
+        self.path = path
+        self.summary = summary
+        self.execution_id = execution_id
+        self.etapa = "iniciando"
+        self.pagina = 0
+        self.paginas_total: int | None = None
+        self.clientes_total: int | None = None
+        self.playlists_ok = 0
+        self.playlists_falhas = 0
+
+    def write(self) -> None:
+        if self.path is None:
+            return
+        payload = {
+            "execucao_id": self.execution_id,
+            "etapa": self.etapa,
+            "pagina": self.pagina,
+            "paginas_total": self.paginas_total,
+            "clientes_feitos": self.summary.new_clients + self.summary.skipped + self.summary.errors,
+            "clientes_total": self.clientes_total,
+            "clientes_pulados": self.summary.skipped,
+            "erros": self.summary.errors,
+            "playlists_ok": self.playlists_ok,
+            "playlists_falhas": self.playlists_falhas,
+            "iniciado_em": self.summary.started_at,
+            "atualizado_em": utc_now(),
+        }
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self.path)  # troca atômica: o publisher nunca lê meio JSON
+        except OSError as exc:
+            log.debug("Não foi possível gravar o progresso: %s", exc)
+
+
 def scrape_client(
     scraper: MusicDeliveryClient,
     conn: sqlite3.Connection,
@@ -1121,6 +1188,7 @@ def scrape_client(
     include_playlists: bool,
     include_playlist_details: bool,
     playlist_cache: dict[int, tuple[dict[str, Any], list[dict[str, Any]]]],
+    playlist_falhas: set[int] | None = None,
 ) -> dict[str, Any]:
     client_id = listing["id"]
     warnings: list[str] = []
@@ -1146,19 +1214,30 @@ def scrape_client(
     detalhes: dict[int, dict[str, Any]] = {}
     vinculos: dict[int, list[dict[str, Any]]] = {}
     if include_playlist_details and playlists:
+        falhas = playlist_falhas if playlist_falhas is not None else set()
         for playlist in playlists:
             playlist_id = playlist.get("playlist_id")
             if not playlist_id:
                 continue
+            # Uma playlist que já falhou nesta execução não é tentada de novo
+            # para cada cliente que a usa: a origem costuma devolver 500 fixo,
+            # e repetir custava ~2 min por cliente (2h de execução no total).
+            # Uma única tentativa aqui; o --retry-playlists tenta de novo no fim.
+            if playlist_id in falhas:
+                log.debug("Playlist %s já falhou nesta execução; pulando.", playlist_id)
+                continue
             if playlist_id not in playlist_cache:
                 try:
-                    response = scraper.get(BASE_URL + f"/playlists/edit/{playlist_id}")
+                    response = scraper.get(
+                        BASE_URL + f"/playlists/edit/{playlist_id}", retries=0,
+                    )
                     detalhe, vinc = parse_playlist_detail_page(response.text, playlist_id)
                     detalhe["coletado_em"] = utc_now()
                     playlist_cache[playlist_id] = (detalhe, vinc)
                 except AuthError:
                     raise
                 except Exception as exc:
+                    falhas.add(playlist_id)
                     warnings.append(f"playlist {playlist_id}: {exc}")
                     log.warning(
                         "Cliente %s: não foi possível coletar playlist %s: %s",
@@ -1188,7 +1267,8 @@ def retry_missing_playlists(
         SELECT DISTINCT pc.playlist_id
           FROM playlists_cliente pc
           LEFT JOIN playlists_detalhes pd ON pd.playlist_id = pc.playlist_id
-         WHERE pc.playlist_id IS NOT NULL AND pd.playlist_id IS NULL
+         WHERE pc.playlist_id IS NOT NULL
+           AND (pd.playlist_id IS NULL OR pd.titulo IS NULL)
          ORDER BY pc.playlist_id
         """
     ).fetchall()
@@ -1202,7 +1282,11 @@ def retry_missing_playlists(
     for playlist_id in missing:
         for attempt in range(1, attempts + 1):
             try:
-                response = scraper.get(BASE_URL + f"/playlists/edit/{playlist_id}")
+                # A recuperação é a última etapa: falhar rápido (1 retry) é
+                # melhor que gastar ~3 min por playlist com HTTP 500 fixo.
+                response = scraper.get(
+                    BASE_URL + f"/playlists/edit/{playlist_id}", retries=1,
+                )
                 detalhe, vinculos = parse_playlist_detail_page(response.text, playlist_id)
                 detalhe["coletado_em"] = utc_now()
                 with conn:
@@ -1245,6 +1329,10 @@ def run(
 
     completed = set() if args.refresh else load_completed(conn)
     playlist_cache: dict[int, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+    playlist_falhas: set[int] = set()
+    progresso = ProgressReporter(getattr(args, "progress_file", None), summary, execution_id)
+    progresso.etapa = "clientes"
+    progresso.write()
     visited_pages: set[str] = set()
     page_url: str | None = BASE_URL + "/clientes"
     stop_reason = "fim da paginação"
@@ -1265,6 +1353,11 @@ def run(
             log.info("Página %d: %s", summary.pages, page_url)
             response = scraper.get(page_url)
             page_clients, next_url = parse_listing_page(response.text, page_url)
+            if summary.pages == 1:
+                progresso.paginas_total = count_listing_pages(response.text)
+                progresso.clientes_total = progresso.paginas_total * LISTING_PAGE_SIZE
+            progresso.pagina = summary.pages
+            progresso.write()
             log.info("  %d cliente(s) encontrado(s) na página.", len(page_clients))
 
             if not page_clients:
@@ -1289,6 +1382,7 @@ def run(
                         include_playlists=not args.skip_playlists,
                         include_playlist_details=not args.skip_playlist_details,
                         playlist_cache=playlist_cache,
+                        playlist_falhas=playlist_falhas,
                     )
                 except AuthError:
                     raise
@@ -1308,6 +1402,9 @@ def run(
                     "[%d] id=%s %s (%.1fs)",
                     summary.new_clients, client_id, display_name[:90], elapsed,
                 )
+                progresso.playlists_ok = len(playlist_cache)
+                progresso.playlists_falhas = len(playlist_falhas)
+                progresso.write()
 
             if stop_reason.startswith("limite"):
                 break
@@ -1349,6 +1446,8 @@ def run(
 
     # A data de criação vem da listagem /playlists, não da página da playlist.
     if not args.skip_playlists and not args.skip_playlist_details:
+        progresso.etapa = "datas_playlists"
+        progresso.write()
         try:
             collect_playlist_creation_dates(scraper, conn)
         except AuthError:
@@ -1357,6 +1456,8 @@ def run(
             log.warning("Coleta das datas de criação interrompida: %s", exc)
 
     if args.retry_playlists:
+        progresso.etapa = "retry_playlists"
+        progresso.write()
         try:
             retry_missing_playlists(scraper, conn)
         except AuthError:
@@ -1364,6 +1465,9 @@ def run(
         except Exception as exc:
             log.warning("Recuperação de playlists interrompida: %s", exc)
 
+    progresso.etapa = "concluido"
+    progresso.clientes_total = summary.new_clients + summary.skipped + summary.errors
+    progresso.write()
     return summary
 
 
@@ -1402,6 +1506,8 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
                         help="Não abre o link de cada playlist (metadados/músicas/vínculos).")
     parser.add_argument("--retry-playlists", action="store_true",
                         help="Ao final, tenta novamente as playlists que ficaram sem detalhe.")
+    parser.add_argument("--progress-file", type=Path, default=None,
+                        help="Grava o andamento da execução em JSON (usado pelo painel).")
     parser.add_argument("--log-file", type=Path, default=Path("musicdelivery_extract.log"),
                         help="Arquivo de log (use '-' para desabilitar).")
     parser.add_argument("-v", "--verbose", action="store_true",

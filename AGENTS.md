@@ -120,3 +120,15 @@ order_by=codigo ASC: MD1, MD2, MD3...; invalid order_by cai no default data_term
 - Workflow `.github/workflows/musicdelivery.yml` (Node 24 + Python 3.11) e botao "Extrair Clientes MD"; credenciais reaproveitam `CLIENT_EMAIL`/`CLIENT_SENHA`. `api/github-dispatch-musicdelivery.js` dispara.
 - Cache do `app.js` foi para `?v=23`.
 - **Normalizacao de UF fica no importador, nao na API.** `normalizarEstado()` em `scripts/import-musicdelivery.js` mapeia sigla e nome (sem acento, case-insensitive) para `Nome-UF`; o filtro e o `GROUP BY` seguem por igualdade exata. Se um dia a origem vier com cidade junto ("SAO PAULO - SP"), o combo nome+sigla ja e tratado; sigla contraditoria cai em branco.
+
+## Clientes MD: custo real da extracao e progresso (30/11)
+- **91% do tempo da extracao eram 10 playlists quebradas.** No log `logs_125570821976.zip` (execucao de 30/11): step 6 levou 2h20; 40 clientes que usavam playlists com HTTP 500/connect timeout somaram 98 min, enquanto os outros 533 clientes somaram 5,8 min. Cada playlist falha custava ~2,5 min **por cliente que a referenciava** (8369 sozinha afetava 19 clientes).
+- Correcao: `playlist_falhas` (set por execucao) marca a playlist que falhou e os clientes seguintes a pulam; `--retry-playlists` tenta uma vez no final com `retries=1`. Execucao completa projetada: ~20-30 min.
+- **`--retry-playlists` nunca recuperava nada** porque a consulta procurava `pd.playlist_id IS NULL`, mas `collect_playlist_creation_dates()` ja criou a linha (com `data_criacao` e `titulo` NULL). Corrigido para `pd.playlist_id IS NULL OR pd.titulo IS NULL`.
+- **Progresso/ETA nao vem do GitHub**: a API de runs so diz em qual step o job esta. O extrator grava `--progress-file /tmp/md-progress.json` (etapa/pagina/clientes/playlists) e o workflow roda `scripts/publish-musicdelivery-progress.js` em paralelo, que faz upsert em `md_progresso` (linha unica `id=1`) a cada 3s. Sem secrets novos: usa o mesmo `DATABASE_URL` do import.
+- `api/md-progresso.js` devolve `ativo`, `percentual` (clientes feitos/total; fallback por pagina), `eta_segundos` (tempo decorrido / feitos x restantes), `decorrido_segundos`. `ativo=false` quando `finalizado_em` existe ou o heartbeat tem mais de 3 min.
+- O monitor casa `run_id` do progresso com o id do run do GitHub para nao exibir linha antiga; `run_id` vem de `GITHUB_RUN_ID` no workflow.
+- `fmtDuration` passou a mostrar horas (`1h 45m 56s`); antes `1h45` virava `105m`.
+- `clientes_total` durante a execucao e' `paginas_total * 30` (limite superior): a barra chega a ~95% e fecha em 100% no fim, porque a ultima pagina e' parcial (573 de 600). Intencional.
+- O publisher define `iniciado_em = EXCLUDED.iniciado_em` (nao `COALESCE`): cada execucao tem seu proprio inicio, senao o cronometro herdava a hora da execucao anterior.
+- Cache do `app.js` foi para `?v=25`.

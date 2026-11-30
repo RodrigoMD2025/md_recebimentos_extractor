@@ -40,13 +40,27 @@ jobs:
           # Mesmas credenciais do extrator de contratos (mesmo sistema Music Delivery).
           CLIENT_EMAIL: ${{ secrets.CLIENT_EMAIL }}
           CLIENT_SENHA: ${{ secrets.CLIENT_SENHA }}
+          # O publisher de progresso grava o andamento direto no Neon.
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
         run: |
+          node scripts/publish-musicdelivery-progress.js \
+            --file /tmp/md-progress.json \
+            --run-id "$GITHUB_RUN_ID" &
+          PUBLISHER_PID=$!
+          set +e
           python python_musicdelivery/musicdelivery_extract.py \
             --db /tmp/musicdelivery.db \
             --refresh \
             --delay 0.1 \
             --retry-playlists \
+            --progress-file /tmp/md-progress.json \
             --log-file -
+          STATUS=$?
+          set -e
+          kill "$PUBLISHER_PID" 2>/dev/null || true
+          wait "$PUBLISHER_PID" 2>/dev/null || true
+          exit "$STATUS"
 
       - name: Importar dados para o Neon
         env:

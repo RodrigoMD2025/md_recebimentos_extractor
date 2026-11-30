@@ -582,7 +582,24 @@ de período sazonal não são coletados.
 A **data de criação** da playlist não aparece em `/playlists/edit/<id>`: ela é lida da listagem
 `/playlists/<offset>` (30 por página) ao final da execução, e é o que a coluna *Criação* do
 modal do cliente mostra. Playlists que a origem responde com erro ficam sem metadados/músicas,
-mas mantêm a data de criação; `--retry-playlists` tenta recuperá-las ao final de cada execução.
+mas mantêm a data de criação; `--retry-playlists` tenta recuperá-las ao final de cada execução
+(a consulta olha `titulo IS NULL`, porque a coleta de datas já criou a linha vazia).
+
+**Playlist com erro persistente não é tentada de novo para cada cliente.** A origem devolve
+HTTP 500/connect timeout em algumas playlists antigas; antes, cada cliente que usava uma delas
+gastava ~2,5 min em retries — 98 dos 140 minutos de uma execução completa. Agora a playlist que
+falha entra num conjunto `playlist_falhas` e é pulada até o fim da execução (o `--retry-playlists`
+tenta uma vez no final, com `retries=1`). A execução completa caiu de ~2h20 para ~20–30 min.
+
+### Progresso, ETA e cronômetro
+
+O GitHub informa apenas em qual *step* o job está, não quantos clientes já foram lidos. Por isso
+o extrator grava `--progress-file /tmp/md-progress.json` (etapa, página, clientes, playlists) e
+o workflow roda `scripts/publish-musicdelivery-progress.js` em paralelo, que faz upsert na tabela
+`md_progresso` a cada 3s. O dashboard lê `GET /api/md-progresso` (autenticado por Firebase) e o
+monitor de *Clientes MD* mostra barra de progresso, ETA aproximado e o tempo decorrido no formato
+`1h 45m 56s`. O campo `run_id` amarra o progresso à execução do GitHub exibida, então uma linha
+antiga não contamina uma execução nova.
 
 ---
 

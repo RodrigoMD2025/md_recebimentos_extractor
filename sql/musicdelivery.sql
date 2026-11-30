@@ -117,6 +117,28 @@ CREATE INDEX IF NOT EXISTS idx_md_plcli_playlist ON md_playlist_clientes (playli
 CREATE INDEX IF NOT EXISTS idx_md_plcli_numero   ON md_playlist_clientes (codigo_numero);
 CREATE INDEX IF NOT EXISTS idx_md_plcli_cliente  ON md_playlist_clientes (cliente_id);
 
+-- Andamento da execução em curso (uma linha, id=1). O extrator grava um JSON
+-- no runner e scripts/publish-musicdelivery-progress.js faz o upsert aqui,
+-- para o painel mostrar barra/ETA durante a coleta — a API do GitHub só diz
+-- em qual step o job está, não quantos clientes já foram lidos.
+CREATE TABLE IF NOT EXISTS md_progresso (
+    id               INTEGER PRIMARY KEY,
+    run_id           TEXT,
+    execucao_id      INTEGER,
+    etapa            TEXT,
+    pagina           INTEGER DEFAULT 0,
+    paginas_total    INTEGER,
+    clientes_feitos  INTEGER DEFAULT 0,
+    clientes_total   INTEGER,
+    clientes_pulados INTEGER DEFAULT 0,
+    erros            INTEGER DEFAULT 0,
+    playlists_ok     INTEGER DEFAULT 0,
+    playlists_falhas INTEGER DEFAULT 0,
+    iniciado_em      TIMESTAMPTZ,
+    atualizado_em    TIMESTAMPTZ DEFAULT NOW(),
+    finalizado_em    TIMESTAMPTZ
+);
+
 CREATE TABLE IF NOT EXISTS md_execucoes (
     id               INTEGER PRIMARY KEY,
     iniciado_em      TIMESTAMPTZ,
