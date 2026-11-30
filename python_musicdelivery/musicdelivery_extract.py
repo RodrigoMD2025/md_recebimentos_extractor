@@ -1465,6 +1465,21 @@ def run(
         except Exception as exc:
             log.warning("Recuperação de playlists interrompida: %s", exc)
 
+    # O finally acima fecha a execucao antes destas duas fases; sem este
+    # ajuste o painel reporta um tempo menor que o real (em 30/11: 40m08s
+    # registrados contra 51m42s de relogio, com 11 min so no retry).
+    concluido_em = utc_now()
+    conn.execute(
+        "UPDATE execucoes SET finalizado_em=?, mensagem=? WHERE id=?",
+        (concluido_em, stop_reason, execution_id),
+    )
+    conn.execute(
+        "INSERT INTO meta (chave, valor) VALUES ('ultima_execucao', ?) "
+        "ON CONFLICT(chave) DO UPDATE SET valor=excluded.valor",
+        (concluido_em,),
+    )
+    conn.commit()
+
     progresso.etapa = "concluido"
     progresso.clientes_total = summary.new_clients + summary.skipped + summary.errors
     progresso.write()

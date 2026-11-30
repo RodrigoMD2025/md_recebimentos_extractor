@@ -588,8 +588,17 @@ mas mantêm a data de criação; `--retry-playlists` tenta recuperá-las ao fina
 **Playlist com erro persistente não é tentada de novo para cada cliente.** A origem devolve
 HTTP 500/connect timeout em algumas playlists antigas; antes, cada cliente que usava uma delas
 gastava ~2,5 min em retries — 98 dos 140 minutos de uma execução completa. Agora a playlist que
-falha entra num conjunto `playlist_falhas` e é pulada até o fim da execução (o `--retry-playlists`
-tenta uma vez no final, com `retries=1`). A execução completa caiu de ~2h20 para ~20–30 min.
+falha entra num conjunto `playlist_falhas` e é pulada até o fim da execução; o `--retry-playlists`
+tenta uma vez no final, e a próxima execução tenta tudo de novo. Se a origem voltar a responder,
+o detalhe entra automaticamente — não há bloqueio do nosso lado. A execução completa caiu de
+~2h20 para ~20–30 min.
+
+**O importador preserva detalhe já coletado.** Como ele faz `TRUNCATE` e recarrega tudo do SQLite
+temporário, uma playlist que tinha detalhe no Neon e falhasse na execução atual seria substituída
+pelo registro vazio (só `data_criacao`). Agora, antes do `TRUNCATE`, o importador lê os detalhes
+com `titulo IS NOT NULL` e os reinjeta quando o SQLite traz a playlist vazia (ou nem traz a linha);
+os vínculos dessas playlists também são preservados. Playlist que funciona normalmente continua
+sendo substituída pelo dado novo — a preservação só cobre o que a coleta não conseguiu reler.
 
 ### Progresso, ETA e cronômetro
 

@@ -120,6 +120,25 @@ async function main() {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+
+    // Preserva o que já foi coletado de playlists que esta execução não
+    // conseguiu ler (HTTP 500/timeout). Sem isso, o TRUNCATE abaixo trocaria
+    // um detalhe bom pelo registro vazio criado só com a data de criação.
+    const preservados = await client.query(`
+      SELECT playlist_id, titulo, tipo_playlist, genero, idades, classes_sociais,
+             hour_start, hour_end, observacoes, status_playlist, musicas_count,
+             musicas, codigo_contratos, data_criacao, coletado_em
+        FROM md_playlist_detalhes
+       WHERE titulo IS NOT NULL
+    `);
+    const preservadosVinculos = await client.query(`
+      SELECT playlist_id, cliente_id, nome_cliente, codigo_contrato, codigo_numero,
+             tocar_sazonal, data_inicial, data_final
+        FROM md_playlist_clientes
+       WHERE playlist_id IN (SELECT playlist_id FROM md_playlist_detalhes WHERE titulo IS NOT NULL)
+    `);
+    const preservadosPorId = new Map(preservados.rows.map((r) => [r.playlist_id, r]));
+
     await client.query("TRUNCATE md_playlists, md_playlist_clientes, md_playlist_detalhes, md_contatos, md_execucoes, md_meta, md_clientes RESTART IDENTITY CASCADE");
 
     const cCols = [
@@ -149,25 +168,66 @@ async function main() {
     );
     console.log(`Inseridas ${playlists.length} playlists.`);
 
-    await bulkInsert(client, "md_playlist_detalhes",
-      ["playlist_id","titulo","tipo_playlist","genero","idades","classes_sociais","hour_start","hour_end","observacoes","status_playlist","musicas_count","musicas","codigo_contratos","data_criacao","coletado_em"],
-      detalhes.map((r) => [
-        r.playlist_id, nn(r.titulo), nn(r.tipo_playlist), nn(r.genero), parseJson(r.idades), parseJson(r.classes_sociais),
-        nn(r.hour_start), nn(r.hour_end), nn(r.observacoes), r.status_playlist, r.musicas_count ?? 0,
-        parseJson(r.musicas_json ?? r.musicas), parseJson(r.codigo_contratos), nn(r.data_criacao), parseTs(r.coletado_em),
-      ])
+    const detalheCols = ["playlist_id","titulo","tipo_playlist","genero","idades","classes_sociais","hour_start","hour_end","observacoes","status_playlist","musicas_count","musicas","codigo_contratos","data_criacao","coletado_em"];
+    const jsonb = (v) => (v === null || v === undefined ? null : JSON.stringify(v));
+    // JSONB do Neon volta como objeto JS; o bulk insert espera string JSON.
+    const detalhePreservado = (p) => [
+      p.playlist_id, nn(p.titulo), nn(p.tipo_playlist), nn(p.genero),
+      jsonb(p.idades), jsonb(p.classes_sociais), nn(p.hour_start), nn(p.hour_end),
+      nn(p.observacoes), p.status_playlist, p.musicas_count ?? 0,
+      jsonb(p.musicas), jsonb(p.codigo_contratos), nn(p.data_criacao), p.coletado_em,
+    ];
+    const detalheSqlite = (r) => [
+      r.playlist_id, nn(r.titulo), nn(r.tipo_playlist), nn(r.genero), parseJson(r.idades), parseJson(r.classes_sociais),
+      nn(r.hour_start), nn(r.hour_end), nn(r.observacoes), r.status_playlist, r.musicas_count ?? 0,
+      parseJson(r.musicas_json ?? r.musicas), parseJson(r.codigo_contratos), nn(r.data_criacao), parseTs(r.coletado_em),
+    ];
+
+    const detalheRows = [];
+    const detalhesPreservadosIds = new Set();
+    const idsNoSqlite = new Set(detalhes.map((r) => r.playlist_id));
+    for (const r of detalhes) {
+      const p = !nn(r.titulo) ? preservadosPorId.get(r.playlist_id) : null;
+      if (p) {
+        detalheRows.push(detalhePreservado(p));
+        detalhesPreservadosIds.add(p.playlist_id);
+      } else {
+        detalheRows.push(detalheSqlite(r));
+      }
+    }
+    // Playlist que nem aparece no SQLite desta execução (ex.: --skip-playlist-details)
+    // mantém o detalhe que já estava no Neon.
+    for (const p of preservados.rows) {
+      if (idsNoSqlite.has(p.playlist_id)) continue;
+      detalheRows.push(detalhePreservado(p));
+      detalhesPreservadosIds.add(p.playlist_id);
+    }
+
+    await bulkInsert(client, "md_playlist_detalhes", detalheCols, detalheRows);
+    console.log(`Inseridos ${detalheRows.length} detalhes de playlist.`);
+    if (detalhesPreservadosIds.size) {
+      console.log(`Preservados ${detalhesPreservadosIds.size} detalhes que já existiam e esta coleta não conseguiu reler.`);
+    }
+
+    const vinculoRow = (r) => [
+      r.playlist_id, r.cliente_id, nn(r.nome_cliente), nn(r.codigo_contrato),
+      r.codigo_contrato ? Number(String(r.codigo_contrato).replace(/\D/g, "")) || null : null,
+      r.tocar_sazonal, nn(r.data_inicial), nn(r.data_final),
+    ];
+    const playlistsComVinculos = new Set(vinculos.map((v) => v.playlist_id));
+    const vinculosPreservados = preservadosVinculos.rows.filter(
+      (v) => detalhesPreservadosIds.has(v.playlist_id) && !playlistsComVinculos.has(v.playlist_id)
     );
-    console.log(`Inseridos ${detalhes.length} detalhes de playlist.`);
+    const vinculoRows = [...vinculos.map(vinculoRow), ...vinculosPreservados.map(vinculoRow)];
 
     await bulkInsert(client, "md_playlist_clientes",
       ["playlist_id","cliente_id","nome_cliente","codigo_contrato","codigo_numero","tocar_sazonal","data_inicial","data_final"],
-      vinculos.map((r) => [
-        r.playlist_id, r.cliente_id, nn(r.nome_cliente), nn(r.codigo_contrato),
-        r.codigo_contrato ? Number(String(r.codigo_contrato).replace(/\D/g, "")) || null : null,
-        r.tocar_sazonal, nn(r.data_inicial), nn(r.data_final),
-      ])
+      vinculoRows
     );
-    console.log(`Inseridos ${vinculos.length} vínculos de playlist.`);
+    console.log(`Inseridos ${vinculoRows.length} vínculos de playlist.`);
+    if (vinculosPreservados.length) {
+      console.log(`Preservados ${vinculosPreservados.length} vínculos das playlists mantidas acima.`);
+    }
 
     await bulkInsert(client, "md_contatos",
       ["cliente_id","ordem","cargo_area","nome","email","telefone_celular"],

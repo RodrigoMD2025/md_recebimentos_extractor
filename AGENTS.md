@@ -132,3 +132,15 @@ order_by=codigo ASC: MD1, MD2, MD3...; invalid order_by cai no default data_term
 - `clientes_total` durante a execucao e' `paginas_total * 30` (limite superior): a barra chega a ~95% e fecha em 100% no fim, porque a ultima pagina e' parcial (573 de 600). Intencional.
 - O publisher define `iniciado_em = EXCLUDED.iniciado_em` (nao `COALESCE`): cada execucao tem seu proprio inicio, senao o cronometro herdava a hora da execucao anterior.
 - Cache do `app.js` foi para `?v=25`.
+
+## Clientes MD: preservacao no importador (30/11)
+- **O importador (`scripts/import-musicdelivery.js`) faz TRUNCATE de `md_playlist_detalhes`/`md_playlist_clientes` e recarrega do SQLite.** Como o SQLite do CI nasce vazio, uma playlist que falhou na execucao atual chega so com `data_criacao` e apagaria o detalhe bom que ja estava no Neon.
+- Correcao: antes do TRUNCATE, le`md_playlist_detalhes WHERE titulo IS NOT NULL` + seus vinculos e reinjeta quando o SQLite traz a playlist com `titulo` NULL **ou nem traz a linha** (caso de `--skip-playlist-details`). Os vinculos preservados so entram para playlists cujo detalhe foi preservado e que nao vieram com vinculos no SQLite.
+- JSONB do Neon volta como objeto JS; `JSON.stringify` antes do bulk insert (o driver nao aceita objeto, e `parseJson` em objeto retorna null — isso zeraria `musicas`/`idades`).
+- Teste real: copia do SQLite com `7092` (titulo zerado) e `7214` (linha apagada) importada → ambas mantiveram titulo/musicas/vinculos no Neon; log "Preservados N detalhes".
+- **Nunca importar o SQLite local de `../musicdelivery-extractor` para o Neon sem conferir a data**: ele era de 17/11 e a producao estava com o dado de 30/11; o import de teste regrediu 1 detalhe/1 vinculo. O caminho certo e' rodar a extracao antes (o banco local e' so um cache).
+- `2026-11-30` ficou rodando uma extracao local com o codigo novo para restaurar/atualizar a producao (DB em `/tmp/opencode/md-fresh.db`).
+- **Execucao real com o codigo novo (30/11): 51m42s** (573 clientes, 0 erros, 20 paginas). O loop de clientes levou ~40m; o retry final ~11m. O retry recuperou 5 playlists que falharam no meio da listagem (8506, 8564, 8576, 8589, 9087) — prova de que a consulta corrigida funciona. As 10 conhecidas continuaram 500.
+- Custo ainda concentrado em poucas playlists: cada tentativa de playlist quebrada custa ~17-35s (connect timeout de 15s + backoff). Para baixar de ~50m, o proximo passo seria encurtar o timeout de conexao ou manter um skip-list de falhas no Neon entre execucoes.
+- **`execucoes.finalizado_em` era escrito no `finally`, antes de `collect_playlist_creation_dates()` e do retry** — a execucao de 30/11 ficou registrada como 40m08s quando o relogio marcava 51m42s. Agora `run()` atualiza `execucoes.finalizado_em` e `meta.ultima_execucao` de novo ao final das duas fases.
+- Producao restaurada em 30/11: 573 clientes, 5349 playlists (3 novas), 626 detalhes (616 com titulo), 5173 vinculos; `coletado_em` de hoje.
